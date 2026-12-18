@@ -1,0 +1,37 @@
+name: Notifiche MicheleBet
+on:
+  schedule:
+    # Ogni 5 minuti: GitHub può ritardare o saltare esecuzioni nei momenti di carico.
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Prova senza inviare notifiche'
+        type: boolean
+        default: false
+      baseline_only:
+        description: 'Registra gli eventi esistenti senza inviarli'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: notifiche-michelebet
+  cancel-in-progress: false
+jobs:
+  invia:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Controlla Firebase e invia notifiche
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          FIREBASE_DB_URL: https://michelebetdb-default-rtdb.europe-west1.firebasedatabase.app
+          ADMIN_EMAIL: michelebetbonus@gmail.com
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          BASELINE_ONLY: ${{ inputs.baseline_only || false }}
+        run: node scripts/notifiche/send-notifications.mjs
