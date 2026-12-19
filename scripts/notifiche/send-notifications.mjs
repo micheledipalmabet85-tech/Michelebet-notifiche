@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * MicheleBet push sender (GitHub Actions, polling + dedupe).
+ * MicheleBet push sender + Diario IA automatico (GitHub Actions, polling + dedupe).
  * Secrets required in GitHub Actions:
  *   FIREBASE_SERVICE_ACCOUNT_JSON  (complete JSON of a dedicated service account)
  * Optional env: FIREBASE_DB_URL, ADMIN_EMAIL, DRY_RUN=true, BASELINE_ONLY=true
@@ -185,97 +185,184 @@ function bombaEvents(iaEvents, publicBomba, now = new Date()) {
   return events;
 }
 
-export function collectEvents({ vipRequests, privateSupport, data, iaEvents, publicBomba, now = new Date() }) {
-  const events = [];
-  for (const [uid, request] of Object.entries(asObject(vipRequests))) {
-    const stamp = Number(request?.updatedAt || request?.createdAt || 0);
-    if (request?.status === 'pending') events.push({
-      id: `vip-request:${uid}:${stamp}`, category: 'admin', audience: 'admin', uid, urgent: true,
-      title: '👑 Nuova richiesta VIP', body: `${clean(request.nickname || request.email || 'Un utente')} ha chiesto l’attivazione VIP.`,
-      url: `${APP_URL}?open=admin-privata`, tag: `vip-request-${uid}` });
-    if (['approved', 'needs_verification', 'rejected'].includes(request?.status)) {
-      const copy = {
-        approved: ['✅ VIP approvato', 'Il tuo VIP MicheleBet è attivo. Apri l’Area VIP per vedere la Bomba.'],
-        needs_verification: ['🔎 Serve una verifica VIP', 'Michele ha bisogno di un’ulteriore verifica. Apri la chat privata.'],
-        rejected: ['Richiesta VIP non approvata', 'Apri la chat privata: se pensi ci sia un errore, rispondi a Michele.']
-      }[request.status];
-      events.push({ id: `vip-status:${uid}:${request.status}:${stamp}`, category: 'privata', audience: 'user', uid, urgent: true,
-        title: copy[0], body: copy[1], url: `${APP_URL}?open=privata`, tag: `vip-status-${uid}` });
-    }
-  }
-  for (const [uid, thread] of Object.entries(asObject(privateSupport))) {
-    for (const [messageId, msg] of Object.entries(asObject(thread?.messages))) {
-      if (!msg || msg.kind === 'vip_request' || msg.kind === 'system') continue; // covered by request/status events
-      if (msg.senderRole === 'user') events.push({
-        id: `private-user:${uid}:${messageId}`, category: 'admin', audience: 'admin', uid, urgent: true,
-        title: '✉️ Nuovo messaggio privato', body: `${clean(msg.nickname || 'Un utente')}: ${clean(msg.text || 'Ha inviato uno screenshot', 100)}`,
-        url: `${APP_URL}?open=admin-privata`, tag: `private-admin-${uid}` });
-      if (msg.senderRole === 'admin') events.push({
-        id: `private-admin:${uid}:${messageId}`, category: 'privata', audience: 'user', uid, urgent: true,
-        title: '✉️ Michele ti ha risposto', body: clean(msg.text || 'Nuovo messaggio nella chat privata.', 120),
-        url: `${APP_URL}?open=privata`, tag: `private-user-${uid}` });
-    }
-  }
-  const todayRome = (() => { const p = romeParts(now); return `${p.year}-${p.month}-${p.day}`; })();
-  const pickEvent = (row, category, label) => {
-    if (!row || String(row.date || '') < todayRome) return;
-    if (row.esito && !/attesa|pending/i.test(String(row.esito))) return;
-    const identity = row.id || hash(JSON.stringify(row));
-    const detail = category === 'singola'
-      ? `${clean(row.match || 'Singola')} · ${clean(row.pick || '')} · quota ${clean(row.quota || '')}`
-      : `${asArray(row.matches).length} partite · quota totale ${clean(row.quota || '')}`;
-    events.push({ id: `${category}:${identity}:${hash(JSON.stringify(row))}`, category, audience: 'all', urgent: false,
-      title: `⚡ Nuovo ${label} di Michele`, body: `${detail}. 18+ · nessuna garanzia.`,
-      url: `${APP_URL}?open=${category}`, tag: category });
-  };
-  for (const row of asArray(data?.singolaData)) pickEvent(row, 'singola', 'Singola');
-  for (const row of asArray(data?.raddoppioData)) pickEvent(row, 'raddoppio', 'Raddoppio');
-  events.push(...bombaEvents(iaEvents, publicBomba, now));
-  return events;
-}
+/* ================= Diario IA automatico (aiDiary) =================
+ * Snapshot giornaliero deterministico di Singola IA e Raddoppio IA con le
+ * stesse regole dell'app, salvato in /aiDiary/days/{YYYY-MM-DD}. Una volta
+ * salvata, la selezione del giorno NON cambia se le quote si muovono.
+ * Stake convenzionale dichiarato: 10U per Singola e 10U per Raddoppio.
+ * Settlement da /match_results (nodo top-level, formato reale:
+ * {id:{home,away,finalScore:"2-1",status:"FT"}}), con fallback su
+ * ia_events.match_results se un domani fosse spostato li'.
+ * DRY_RUN: calcola e logga, non scrive nulla.
+ * BASELINE_ONLY: riguarda solo le notifiche; snapshot e settlement del
+ * Diario IA girano comunque (sono idempotenti e non inviano nulla).
+ */
+export const AI_DIARY_STAKE_UNITS = 10;
+const AI_DIARY_MAX_STALE_MS = 36 * 3600000;
 
-async function main() {
-  const sa = parseServiceAccount();
-  TOKEN = await accessToken(sa);
-  const [stateRaw, tokens, prefs, users, vipRequests, privateSupport, data, iaEvents, publicBomba] = await Promise.all([
-    db('/notificationState.json'), db('/notificationTokens.json'), db('/notificationPrefs.json'), db('/users.json'),
-    db('/vipRequests.json'), db('/privateSupport.json'), db('/data.json'), db('/ia_events.json'), db('/publicVipBombs/current.json')
-  ]);
-  const firstRun = !stateRaw?.initializedAt;
-  const seen = { ...asObject(stateRaw?.seen) };
-  const events = collectEvents({ vipRequests, privateSupport, data, iaEvents, publicBomba });
-  const fresh = events.filter(e => !seen[hash(e.id)]).slice(0, MAX_EVENTS_PER_RUN);
-  let sent = 0, failed = 0, invalidTokens = 0;
-  if (!firstRun && !BASELINE_ONLY) {
-    for (const event of fresh) {
-      const recipients = recipientsFor(event, tokens, prefs, users);
-      let delivered = 0;
-      for (const recipient of recipients) {
-        const result = await sendFcm(sa, recipient, event);
-        if (result.ok) { sent++; delivered++; }
-        else {
-          failed++;
-          if (result.invalid && !DRY_RUN) {
-            invalidTokens++;
-            await db(`/notificationTokens/${recipient.uid}/${recipient.tokenId}.json`, { method: 'DELETE' }).catch(() => null);
-          }
-        }
-      }
-      // Mark seen even with zero recipients: enabling later must not replay old events.
-      seen[hash(event.id)] = Date.now();
-      console.log(`${event.category}: ${recipients.length} dispositivi, ${delivered} invii accettati da FCM`);
-    }
-  } else {
-    for (const event of events) seen[hash(event.id)] = Date.now();
-    console.log(`Baseline notifiche: ${events.length} eventi esistenti registrati senza invio.`);
+function romeTodayIso(now = new Date()) {
+  const p = romeParts(now);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+// Converte una data/ora Europe/Rome in istante UTC (gestisce ora legale).
+function romeWallToUtc(isoDate, time) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const [hh, mm] = String(time || '23:59').slice(0, 5).split(':').map(Number);
+  let guess = Date.UTC(y, m - 1, d, hh || 0, mm || 0);
+  for (let i = 0; i < 2; i++) {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false
+    }).formatToParts(new Date(guess)).map(p => [p.type, p.value]));
+    const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute);
+    guess += Date.UTC(y, m - 1, d, hh || 0, mm || 0) - asUtc;
   }
-  const cutoff = Date.now() - STATE_RETENTION_MS;
-  for (const [key, value] of Object.entries(seen)) if (Number(value) < cutoff) delete seen[key];
-  if (!DRY_RUN) await db('/notificationState.json', { method: 'PUT', body: JSON.stringify({
-    initializedAt: stateRaw?.initializedAt || Date.now(), updatedAt: Date.now(), seen
-  }) });
-  console.log(`Fine: eventi nuovi=${firstRun || BASELINE_ONLY ? 0 : fresh.length}, invii=${sent}, errori=${failed}, token rimossi=${invalidTokens}, dryRun=${DRY_RUN}`);
+  return new Date(guess);
 }
-if (import.meta.url === `file://${process.argv[1]}`) {
-  main().catch(error => { console.error(error.message); process.exit(1); });
+function aiEventStart(event) {
+  if (event.startsAt && !Number.isNaN(Date.parse(event.startsAt))) return new Date(event.startsAt);
+  const iso = eventIsoDate(event);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return new Date(NaN);
+  return romeWallToUtc(iso, /^\d{2}:\d{2}/.test(event.time || '') ? event.time : '23:59');
 }
+// Replica esatta di selectionsFromEvent() dell'app: probabilita' no-vig da
+// 1X2 e Over/Under 2.5; sono incluse solo le label presenti in markets con
+// una quota (nel feed reale 1X/X2/12 hanno una quota derivata, quindi
+// possono essere selezionate, esattamente come nell'app).
+export function aiSelectionsFromEvent(event) {
+  const markets = {};
+  for (const m of asArray(event.markets)) {
+    if (m?.label && Number(m.odd) > 1) markets[m.label] = { ...m, odd: Number(m.odd) };
+  }
+  const probs = {};
+  if (markets['1 Fisso'] && markets.X && markets['2 Fisso']) {
+    const s = ['1 Fisso', 'X', '2 Fisso'].reduce((a, k) => a + 1 / markets[k].odd, 0);
+    for (const k of ['1 Fisso', 'X', '2 Fisso']) probs[k] = (1 / markets[k].odd) / s;
+    probs['1X'] = probs['1 Fisso'] + probs.X;
+    probs.X2 = probs.X + probs['2 Fisso'];
+    probs['12'] = probs['1 Fisso'] + probs['2 Fisso'];
+  }
+  if (markets['Over 2.5'] && markets['Under 2.5']) {
+    const s = 1 / markets['Over 2.5'].odd + 1 / markets['Under 2.5'].odd;
+    probs['Over 2.5'] = (1 / markets['Over 2.5'].odd) / s;
+    probs['Under 2.5'] = (1 / markets['Under 2.5'].odd) / s;
+  }
+  return Object.keys(probs).filter(label => markets[label]).map(label => ({
+    eventId: event.id || `${event.home}-${event.away}-${event.matchDate}`,
+    date: eventIsoDate(event), time: event.time || '', startsAt: event.startsAt || null,
+    league: event.leagueFull || event.league || '',
+    home: event.home || '', away: event.away || '', match: `${event.home} – ${event.away}`,
+    label, odd: markets[label].odd, prob: probs[label],
+    edge: probs[label] * markets[label].odd - 1,
+    marketScore: Number(event.marketScore || 0), bookmaker: markets[label].bookmaker || ''
+  }));
+}
+export function chooseAiSingola(rows, excludeEventIds = new Set()) {
+  return rows.filter(r => r.odd >= 1.70 && r.odd <= 2.00 && r.marketScore >= 70 && !excludeEventIds.has(r.eventId))
+    .sort((a, b) => b.prob - a.prob || b.edge - a.edge || b.marketScore - a.marketScore)[0] || null;
+}
+export function chooseAiRaddoppio(rows, singola) {
+  const legs = rows.filter(r => r.odd >= 1.25 && r.odd <= 1.60 && r.prob >= 0.62 && r.marketScore >= 70
+    && (!singola || r.eventId !== singola.eventId));
+  let best = null;
+  for (let i = 0; i < legs.length; i++) for (let j = i + 1; j < legs.length; j++) {
+    const a = legs[i], b = legs[j];
+    if (a.eventId === b.eventId) continue;
+    const total = a.odd * b.odd;
+    if (total < 1.90 || total > 2.10) continue;
+    const prob = a.prob * b.prob;
+    if (!best || prob > best.prob) best = { legs: [a, b], odd: total, prob };
+  }
+  return best;
+}
+const round4 = v => Math.round(Number(v) * 10000) / 10000;
+function aiLegSnapshot(leg) {
+  return {
+    eventId: leg.eventId, home: leg.home, away: leg.away, match: leg.match,
+    league: leg.league, date: leg.date, time: leg.time, startsAt: leg.startsAt,
+    label: leg.label, odd: round4(leg.odd), prob: round4(leg.prob),
+    marketScore: leg.marketScore, bookmaker: leg.bookmaker,
+    status: 'pending', finalScore: null
+  };
+}
+function aiEntrySnapshot(type, pick) {
+  const legs = type === 'singola' ? [pick] : pick.legs;
+  return {
+    type, legs: legs.map(aiLegSnapshot),
+    totalOdds: round4(type === 'singola' ? pick.odd : pick.odd),
+    combinedProbability: round4(type === 'singola' ? pick.prob : pick.prob),
+    stakeUnits: AI_DIARY_STAKE_UNITS,
+    status: 'pending', profitUnits: null, settledAt: null
+  };
+}
+/* Candidato snapshot: prima data futura (da oggi Europe/Rome) con Singola e
+ * Raddoppio entrambi validi, come fa l'app. Se nessuna data ha entrambi ma
+ * OGGI ha una sola selezione valida, snapshot parziale trasparente di oggi
+ * (l'altra puo' essere completata in un run successivo, senza toccare la
+ * prima). Dati stale >36h o partite gia' iniziate: nessuno snapshot. */
+export function planAiSnapshot(iaEvents, now = new Date()) {
+  const updatedMs = iaEvents?.updatedAt ? new Date(iaEvents.updatedAt).getTime() : NaN;
+  if (!Number.isFinite(updatedMs)) return { ok: false, reason: 'ia_events senza updatedAt valido' };
+  if (now.getTime() - updatedMs > AI_DIARY_MAX_STALE_MS) return { ok: false, reason: 'dati IA stale (>36h)' };
+  if (updatedMs - now.getTime() > 3600000) return { ok: false, reason: 'updatedAt IA nel futuro' };
+  const today = romeTodayIso(now);
+  const future = asArray(iaEvents?.events).filter(e => {
+    const start = aiEventStart(e);
+    return Number.isFinite(start.getTime()) && start > now && eventIsoDate(e) >= today;
+  });
+  const dates = [...new Set(future.map(eventIsoDate))].sort();
+  let todayPartial = null;
+  for (const date of dates) {
+    const rows = future.filter(e => eventIsoDate(e) === date).flatMap(aiSelectionsFromEvent);
+    const singola = chooseAiSingola(rows);
+    const raddoppio = chooseAiRaddoppio(rows, singola);
+    if (singola && raddoppio) return { ok: true, date, singola, raddoppio, partial: false };
+    if (date === today && (singola || raddoppio)) todayPartial = { ok: true, date, singola, raddoppio, partial: true };
+  }
+  if (todayPartial) return todayPartial;
+  return { ok: false, reason: 'nessuna selezione IA valida nelle partite future' };
+}
+const normName = v => String(v ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '')
+  .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+export function evaluateAiLabel(label, homeGoals, awayGoals) {
+  const total = homeGoals + awayGoals;
+  switch (String(label || '').trim()) {
+    case '1 Fisso': case '1': return homeGoals > awayGoals;
+    case 'X': return homeGoals === awayGoals;
+    case '2 Fisso': case '2': return awayGoals > homeGoals;
+    case '1X': return homeGoals >= awayGoals;
+    case 'X2': return awayGoals >= homeGoals;
+    case '12': return homeGoals !== awayGoals;
+    case 'Over 2.5': return total >= 3;
+    case 'Under 2.5': return total <= 2;
+    default: return null; // label sconosciuta: mai chiudere
+  }
+}
+/* Trova il risultato di una gamba senza falsi positivi:
+ * 1) match esatto per eventId, verificando home/away se presenti;
+ * 2) fallback solo se UNICO match per home+away normalizzati.
+ * Ambiguo, incoerente o non FT => null (resta in attesa). */
+export function findAiResult(leg, matchResults) {
+  const results = asObject(matchResults);
+  const parse = r => {
+    if (!r || typeof r !== 'object') return null;
+    if (r.status && !/^(ft|finished|completed|full.?time)$/i.test(String(r.status).trim())) return null;
+    const m = String(r.finalScore ?? r.score ?? '').trim().match(/^(\d+)\s*[-:]\s*(\d+)$/);
+    if (!m) return null;
+    return { homeGoals: Number(m[1]), awayGoals: Number(m[2]), finalScore: `${m[1]}-${m[2]}` };
+  };
+  const namesOk = r => (!r.home || normName(r.home) === normName(leg.home))
+    && (!r.away || normName(r.away) === normName(leg.away));
+  const byId = results[leg.eventId]
+    || Object.values(results).find(r => r && (r.id === leg.eventId || r.eventId === leg.eventId));
+  if (byId) return namesOk(byId) ? parse(byId) : null;
+  const candidates = Object.values(results).filter(r => r
+    && normName(r.home) === normName(leg.home) && normName(r.away) === normName(leg.away));
+  if (candidates.length !== 1) return null;
+  return parse(candidates[0]);
+}
+function settleAiEntry(entry, matchResults, now) {
+  if (!entry || !Array.isArray(entry.legs)) return false;
+  let changed = false;
+  for (const leg of entry.legs) {
+    if (leg.status === 'won' || leg.status ===
