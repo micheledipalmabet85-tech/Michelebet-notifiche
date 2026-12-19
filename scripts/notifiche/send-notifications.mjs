@@ -365,4 +365,226 @@ function settleAiEntry(entry, matchResults, now) {
   if (!entry || !Array.isArray(entry.legs)) return false;
   let changed = false;
   for (const leg of entry.legs) {
-    if (leg.status === 'won' || leg.status ===
+    if (leg.status === 'won' || leg.status === 'lost') continue;
+    const start = leg.startsAt ? new Date(leg.startsAt) : romeWallToUtc(leg.date || '9999-12-31', leg.time);
+    if (Number.isFinite(start.getTime()) && start > now) continue; // risultato impossibile: ambiguo
+    const result = findAiResult(leg, matchResults);
+    if (!result) continue;
+    const won = evaluateAiLabel(leg.label, result.homeGoals, result.awayGoals);
+    if (won === null) continue;
+    leg.status = won ? 'won' : 'lost';
+    leg.finalScore = result.finalScore;
+    changed = true;
+  }
+  const stake = Number(entry.stakeUnits) || AI_DIARY_STAKE_UNITS;
+  let status = 'pending', profit = null;
+  if (entry.legs.some(l => l.status === 'lost')) { status = 'lost'; profit = -stake; }
+  else if (entry.legs.length && entry.legs.every(l => l.status === 'won')) {
+    status = 'won'; profit = round4(stake * (Number(entry.totalOdds) - 1));
+  }
+  if (entry.status !== status || entry.profitUnits !== profit) {
+    entry.status = status; entry.profitUnits = profit;
+    entry.settledAt = status === 'pending' ? null : now.toISOString();
+    changed = true;
+  }
+  return changed;
+}
+/* Funzione pura: dato lo stato corrente, restituisce le scritture da fare
+ * (una per giorno modificato) e i log. Idempotente: rieseguirla sullo stato
+ * aggiornato non produce altre scritture. */
+export function buildAiDiaryUpdate({ iaEvents, matchResults, aiDiary, now = new Date() }) {
+  const logs = [];
+  const days = JSON.parse(JSON.stringify(asObject(aiDiary?.days)));
+  const dirty = new Set();
+  const results = matchResults && Object.keys(asObject(matchResults)).length
+    ? matchResults : iaEvents?.match_results;
+
+  // 1) Snapshot (o completamento della parte mancante di un giorno parziale)
+  const plan = planAiSnapshot(iaEvents, now);
+  if (!plan.ok) {
+    logs.push(`Diario IA: nessuno snapshot (${plan.reason}).`);
+  } else {
+    const existing = days[plan.date];
+    if (!existing) {
+      days[plan.date] = {
+        date: plan.date, createdAt: now.toISOString(),
+        sourceUpdatedAt: iaEvents.updatedAt || null,
+        singola: plan.singola ? aiEntrySnapshot('singola', plan.singola) : null,
+        raddoppio: plan.raddoppio ? aiEntrySnapshot('raddoppio', plan.raddoppio) : null,
+        partial: plan.partial === true
+      };
+      dirty.add(plan.date);
+      logs.push(`Diario IA: snapshot ${plan.date} creato (${plan.partial ? 'parziale: una sola selezione valida' : 'Singola + Raddoppio'}).`);
+    } else if ((!existing.singola && plan.singola) || (!existing.raddoppio && plan.raddoppio)) {
+      // Completa solo la parte mancante; mai sostituire quella gia' salvata.
+      // Se il Raddoppio esiste gia', la Singola non deve riusare le sue partite.
+      if (!existing.singola && plan.singola) {
+        const used = new Set((existing.raddoppio?.legs || []).map(l => l.eventId));
+        if (used.has(plan.singola.eventId)) {
+          const rows = asArray(iaEvents?.events)
+            .filter(e => eventIsoDate(e) === plan.date && aiEventStart(e) > now)
+            .flatMap(aiSelectionsFromEvent);
+          const alt = chooseAiSingola(rows, used);
+          if (alt) { existing.singola = aiEntrySnapshot('singola', alt); dirty.add(plan.date); }
+        } else { existing.singola = aiEntrySnapshot('singola', plan.singola); dirty.add(plan.date); }
+      }
+      if (!existing.raddoppio && plan.raddoppio) {
+        const singolaEvent = existing.singola?.legs?.[0]?.eventId;
+        let candidate = plan.raddoppio;
+        if (candidate.legs.some(l => l.eventId === singolaEvent)) {
+          // Ricalcola escludendo la partita della Singola gia' salvata.
+          const rows = asArray(iaEvents?.events)
+            .filter(e => eventIsoDate(e) === plan.date && aiEventStart(e) > now)
+            .flatMap(aiSelectionsFromEvent);
+          candidate = chooseAiRaddoppio(rows, { eventId: singolaEvent });
+        }
+        if (candidate) {
+          existing.raddoppio = aiEntrySnapshot('raddoppio', candidate);
+          dirty.add(plan.date);
+        }
+      }
+      if (dirty.has(plan.date)) {
+        existing.partial = !(existing.singola && existing.raddoppio);
+        logs.push(`Diario IA: snapshot ${plan.date} completato (parte mancante aggiunta, selezione esistente invariata).`);
+      } else {
+        logs.push(`Diario IA: snapshot ${plan.date} gia' presente, nessuna modifica.`);
+      }
+    } else {
+      logs.push(`Diario IA: snapshot ${plan.date} gia' presente, nessuna modifica.`);
+    }
+  }
+
+  // 2) Settlement di tutti i giorni non chiusi
+  for (const [date, day] of Object.entries(days)) {
+    if (!day || typeof day !== 'object') continue;
+    let changed = false;
+    for (const type of ['singola', 'raddoppio']) {
+      if (day[type] && settleAiEntry(day[type], results, now)) changed = true;
+    }
+    if (changed) { dirty.add(date); logs.push(`Diario IA: risultati aggiornati per ${date}.`); }
+  }
+
+  return {
+    writes: [...dirty].sort().map(date => ({ date, day: days[date] })),
+    logs, plan
+  };
+}
+export async function updateAiDiary({ iaEvents, matchResults, aiDiary }) {
+  const { writes, logs } = buildAiDiaryUpdate({ iaEvents, matchResults, aiDiary });
+  for (const line of logs) console.log(line);
+  if (DRY_RUN) {
+    console.log(`Diario IA (dry-run): ${writes.length} giorn${writes.length === 1 ? 'o' : 'i'} da scrivere, nessuna scrittura effettuata.`);
+    return;
+  }
+  for (const { date, day } of writes) {
+    await db(`/aiDiary/days/${date}.json`, { method: 'PUT', body: JSON.stringify(day) });
+  }
+  if (writes.length || !aiDiary?.meta) {
+    await db('/aiDiary/meta.json', { method: 'PUT', body: JSON.stringify({
+      version: 1, stakeUnits: AI_DIARY_STAKE_UNITS,
+      note: 'Snapshot automatico Singola/Raddoppio IA. Stake convenzionale 10U ciascuno. Probabilita di mercato, nessuna garanzia.',
+      updatedAt: new Date().toISOString()
+    }) });
+  }
+  console.log(`Diario IA: ${writes.length} giorn${writes.length === 1 ? 'o aggiornato' : 'i aggiornati'}.`);
+}
+
+export function collectEvents({ vipRequests, privateSupport, data, iaEvents, publicBomba, now = new Date() }) {
+  const events = [];
+  for (const [uid, request] of Object.entries(asObject(vipRequests))) {
+    const stamp = Number(request?.updatedAt || request?.createdAt || 0);
+    if (request?.status === 'pending') events.push({
+      id: `vip-request:${uid}:${stamp}`, category: 'admin', audience: 'admin', uid, urgent: true,
+      title: '👑 Nuova richiesta VIP', body: `${clean(request.nickname || request.email || 'Un utente')} ha chiesto l’attivazione VIP.`,
+      url: `${APP_URL}?open=admin-privata`, tag: `vip-request-${uid}` });
+    if (['approved', 'needs_verification', 'rejected'].includes(request?.status)) {
+      const copy = {
+        approved: ['✅ VIP approvato', 'Il tuo VIP MicheleBet è attivo. Apri l’Area VIP per vedere la Bomba.'],
+        needs_verification: ['🔎 Serve una verifica VIP', 'Michele ha bisogno di un’ulteriore verifica. Apri la chat privata.'],
+        rejected: ['Richiesta VIP non approvata', 'Apri la chat privata: se pensi ci sia un errore, rispondi a Michele.']
+      }[request.status];
+      events.push({ id: `vip-status:${uid}:${request.status}:${stamp}`, category: 'privata', audience: 'user', uid, urgent: true,
+        title: copy[0], body: copy[1], url: `${APP_URL}?open=privata`, tag: `vip-status-${uid}` });
+    }
+  }
+  for (const [uid, thread] of Object.entries(asObject(privateSupport))) {
+    for (const [messageId, msg] of Object.entries(asObject(thread?.messages))) {
+      if (!msg || msg.kind === 'vip_request' || msg.kind === 'system') continue; // covered by request/status events
+      if (msg.senderRole === 'user') events.push({
+        id: `private-user:${uid}:${messageId}`, category: 'admin', audience: 'admin', uid, urgent: true,
+        title: '✉️ Nuovo messaggio privato', body: `${clean(msg.nickname || 'Un utente')}: ${clean(msg.text || 'Ha inviato uno screenshot', 100)}`,
+        url: `${APP_URL}?open=admin-privata`, tag: `private-admin-${uid}` });
+      if (msg.senderRole === 'admin') events.push({
+        id: `private-admin:${uid}:${messageId}`, category: 'privata', audience: 'user', uid, urgent: true,
+        title: '✉️ Michele ti ha risposto', body: clean(msg.text || 'Nuovo messaggio nella chat privata.', 120),
+        url: `${APP_URL}?open=privata`, tag: `private-user-${uid}` });
+    }
+  }
+  const todayRome = (() => { const p = romeParts(now); return `${p.year}-${p.month}-${p.day}`; })();
+  const pickEvent = (row, category, label) => {
+    if (!row || String(row.date || '') < todayRome) return;
+    if (row.esito && !/attesa|pending/i.test(String(row.esito))) return;
+    const identity = row.id || hash(JSON.stringify(row));
+    const detail = category === 'singola'
+      ? `${clean(row.match || 'Singola')} · ${clean(row.pick || '')} · quota ${clean(row.quota || '')}`
+      : `${asArray(row.matches).length} partite · quota totale ${clean(row.quota || '')}`;
+    events.push({ id: `${category}:${identity}:${hash(JSON.stringify(row))}`, category, audience: 'all', urgent: false,
+      title: `⚡ Nuovo ${label} di Michele`, body: `${detail}. 18+ · nessuna garanzia.`,
+      url: `${APP_URL}?open=${category}`, tag: category });
+  };
+  for (const row of asArray(data?.singolaData)) pickEvent(row, 'singola', 'Singola');
+  for (const row of asArray(data?.raddoppioData)) pickEvent(row, 'raddoppio', 'Raddoppio');
+  events.push(...bombaEvents(iaEvents, publicBomba, now));
+  return events;
+}
+
+async function main() {
+  const sa = parseServiceAccount();
+  TOKEN = await accessToken(sa);
+  const [stateRaw, tokens, prefs, users, vipRequests, privateSupport, data, iaEvents, publicBomba, matchResults, aiDiary] = await Promise.all([
+    db('/notificationState.json'), db('/notificationTokens.json'), db('/notificationPrefs.json'), db('/users.json'),
+    db('/vipRequests.json'), db('/privateSupport.json'), db('/data.json'), db('/ia_events.json'), db('/publicVipBombs/current.json'),
+    db('/match_results.json').catch(() => null), db('/aiDiary.json').catch(() => null)
+  ]);
+  // Diario IA: idempotente, non invia notifiche. Un suo errore non deve
+  // bloccare le notifiche, ma resta visibile nei log del workflow.
+  try { await updateAiDiary({ iaEvents, matchResults, aiDiary }); }
+  catch (error) { console.error(`Diario IA: errore non bloccante: ${error.message}`); }
+  const firstRun = !stateRaw?.initializedAt;
+  const seen = { ...asObject(stateRaw?.seen) };
+  const events = collectEvents({ vipRequests, privateSupport, data, iaEvents, publicBomba });
+  const fresh = events.filter(e => !seen[hash(e.id)]).slice(0, MAX_EVENTS_PER_RUN);
+  let sent = 0, failed = 0, invalidTokens = 0;
+  if (!firstRun && !BASELINE_ONLY) {
+    for (const event of fresh) {
+      const recipients = recipientsFor(event, tokens, prefs, users);
+      let delivered = 0;
+      for (const recipient of recipients) {
+        const result = await sendFcm(sa, recipient, event);
+        if (result.ok) { sent++; delivered++; }
+        else {
+          failed++;
+          if (result.invalid && !DRY_RUN) {
+            invalidTokens++;
+            await db(`/notificationTokens/${recipient.uid}/${recipient.tokenId}.json`, { method: 'DELETE' }).catch(() => null);
+          }
+        }
+      }
+      // Mark seen even with zero recipients: enabling later must not replay old events.
+      seen[hash(event.id)] = Date.now();
+      console.log(`${event.category}: ${recipients.length} dispositivi, ${delivered} invii accettati da FCM`);
+    }
+  } else {
+    for (const event of events) seen[hash(event.id)] = Date.now();
+    console.log(`Baseline notifiche: ${events.length} eventi esistenti registrati senza invio.`);
+  }
+  const cutoff = Date.now() - STATE_RETENTION_MS;
+  for (const [key, value] of Object.entries(seen)) if (Number(value) < cutoff) delete seen[key];
+  if (!DRY_RUN) await db('/notificationState.json', { method: 'PUT', body: JSON.stringify({
+    initializedAt: stateRaw?.initializedAt || Date.now(), updatedAt: Date.now(), seen
+  }) });
+  console.log(`Fine: eventi nuovi=${firstRun || BASELINE_ONLY ? 0 : fresh.length}, invii=${sent}, errori=${failed}, token rimossi=${invalidTokens}, dryRun=${DRY_RUN}`);
+}
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch(error => { console.error(error.message); process.exit(1); });
+}
