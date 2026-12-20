@@ -159,9 +159,12 @@ function bombaExists(events) {
 }
 function bombaEvents(iaEvents, publicBomba, now = new Date()) {
   if (publicBomba?.id) {
-    return [{ id: `bomba:${publicBomba.id}`, category: 'bomba', audience: 'all', urgent: false,
+    // Id con timestamp di pubblicazione: una ripubblicazione genera una nuova
+    // notifica, i run ripetuti della stessa pubblicazione restano deduplicati.
+    const stamp = publicBomba.updatedAt || publicBomba.publishedAt || '';
+    return [{ id: `bomba:${publicBomba.id}${stamp ? `:${stamp}` : ''}`, category: 'bomba', audience: 'all', urgent: false,
       title: '👑 Bomba VIP disponibile', body: `${clean(publicBomba.title || 'Bomba VIP MicheleBet')} è disponibile nell’Area VIP. 18+ · nessuna garanzia.`,
-      url: `${APP_URL}?open=vip`, tag: `bomba-${publicBomba.id}` }];
+      url: `${APP_URL}?open=vip`, tag: `bomba-${publicBomba.id}${stamp ? `-${stamp}` : ''}` }];
   }
   const updatedMs = iaEvents?.updatedAt ? new Date(iaEvents.updatedAt).getTime() : NaN;
   if (!Number.isFinite(updatedMs) || now.getTime() - updatedMs > 36 * 3600000 || updatedMs - now.getTime() > 3600000) return [];
@@ -177,10 +180,13 @@ function bombaEvents(iaEvents, publicBomba, now = new Date()) {
       const date = eventIsoDate(e);
       return date >= win.start && date <= win.end && eventStart(e) > now && (!win.cupsOnly || cupRe.test(`${e.league || ''} ${e.leagueFull || ''}`));
     });
+    // Id legato all'aggiornamento dati (ia_events.updatedAt): se la Bomba torna
+    // disponibile dopo un nuovo sync nella stessa finestra (es. weekend ven->lun)
+    // parte una nuova notifica; stesso sync = stesso id, dedupe nei run ripetuti.
     if (inWindow.length && bombaExists(inWindow)) events.push({
-      id: `bomba:${win.id}`, category: 'bomba', audience: 'all', urgent: false,
+      id: `bomba:${win.id}:${new Date(updatedMs).toISOString()}`, category: 'bomba', audience: 'all', urgent: false,
       title: '👑 Bomba VIP disponibile', body: `${win.title} è disponibile nell’Area VIP. Giocata ad altissimo rischio, nessuna garanzia. 18+`,
-      url: `${APP_URL}?open=vip`, tag: `bomba-${win.id}` });
+      url: `${APP_URL}?open=vip`, tag: `bomba-${win.id}-${updatedMs}` });
   }
   return events;
 }
