@@ -301,32 +301,40 @@ function aiEntrySnapshot(type, pick) {
     status: 'pending', profitUnits: null, settledAt: null
   };
 }
-/* Candidato snapshot: prima data futura (da oggi Europe/Rome) con Singola e
- * Raddoppio entrambi validi, come fa l'app. Se nessuna data ha entrambi ma
- * OGGI ha una sola selezione valida, snapshot parziale trasparente di oggi
- * (l'altra puo' essere completata in un run successivo, senza toccare la
- * prima). Dati stale >36h o partite gia' iniziate: nessuno snapshot. */
+/* Candidato snapshot: UNA sola proposta per giorno, creata SOLO completa
+ * (Singola + Raddoppio entrambi validi) e mai piu' modificata/completata:
+ * se un giorno ha una sola selezione valida non si crea nulla (l'app mostra
+ * "in preparazione"), cosi' durante la giornata non compare mai una seconda
+ * proposta. Date ammesse: oggi o domani Europe/Rome, e al massimo il giorno
+ * dopo l'ultimo aggiornamento quote (sync lun/mer/ven: ven->sab ok, dom no,
+ * resta in preparazione fino al sync di lunedi'). Dati stale >36h o partite
+ * gia' iniziate: nessuno snapshot. */
+function addDaysIsoDate(iso, days) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
 export function planAiSnapshot(iaEvents, now = new Date()) {
   const updatedMs = iaEvents?.updatedAt ? new Date(iaEvents.updatedAt).getTime() : NaN;
   if (!Number.isFinite(updatedMs)) return { ok: false, reason: 'ia_events senza updatedAt valido' };
   if (now.getTime() - updatedMs > AI_DIARY_MAX_STALE_MS) return { ok: false, reason: 'dati IA stale (>36h)' };
   if (updatedMs - now.getTime() > 3600000) return { ok: false, reason: 'updatedAt IA nel futuro' };
   const today = romeTodayIso(now);
+  const tomorrow = addDaysIsoDate(today, 1);
+  const sourceDay = romeTodayIso(new Date(updatedMs));
+  const maxDate = addDaysIsoDate(sourceDay, 1) < tomorrow ? addDaysIsoDate(sourceDay, 1) : tomorrow;
   const future = asArray(iaEvents?.events).filter(e => {
     const start = aiEventStart(e);
-    return Number.isFinite(start.getTime()) && start > now && eventIsoDate(e) >= today;
+    const date = eventIsoDate(e);
+    return Number.isFinite(start.getTime()) && start > now && date >= today && date <= maxDate;
   });
   const dates = [...new Set(future.map(eventIsoDate))].sort();
-  let todayPartial = null;
   for (const date of dates) {
     const rows = future.filter(e => eventIsoDate(e) === date).flatMap(aiSelectionsFromEvent);
     const singola = chooseAiSingola(rows);
     const raddoppio = chooseAiRaddoppio(rows, singola);
     if (singola && raddoppio) return { ok: true, date, singola, raddoppio, partial: false };
-    if (date === today && (singola || raddoppio)) todayPartial = { ok: true, date, singola, raddoppio, partial: true };
   }
-  if (todayPartial) return todayPartial;
-  return { ok: false, reason: 'nessuna selezione IA valida nelle partite future' };
+  return { ok: false, reason: 'nessuna proposta IA completa (Singola+Raddoppio) per oggi/domani con dati freschi' };
 }
 const normName = v => String(v ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '')
   .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -405,7 +413,7 @@ export function buildAiDiaryUpdate({ iaEvents, matchResults, aiDiary, now = new 
   const results = matchResults && Object.keys(asObject(matchResults)).length
     ? matchResults : iaEvents?.match_results;
 
-  // 1) Snapshot (o completamento della parte mancante di un giorno parziale)
+  // 1) Snapshot giornaliera completa e congelata (mai completata/sostituita)
   const plan = planAiSnapshot(iaEvents, now);
   if (!plan.ok) {
     logs.push(`Diario IA: nessuno snapshot (${plan.reason}).`);
@@ -420,42 +428,10 @@ export function buildAiDiaryUpdate({ iaEvents, matchResults, aiDiary, now = new 
         partial: plan.partial === true
       };
       dirty.add(plan.date);
-      logs.push(`Diario IA: snapshot ${plan.date} creato (${plan.partial ? 'parziale: una sola selezione valida' : 'Singola + Raddoppio'}).`);
-    } else if ((!existing.singola && plan.singola) || (!existing.raddoppio && plan.raddoppio)) {
-      // Completa solo la parte mancante; mai sostituire quella gia' salvata.
-      // Se il Raddoppio esiste gia', la Singola non deve riusare le sue partite.
-      if (!existing.singola && plan.singola) {
-        const used = new Set((existing.raddoppio?.legs || []).map(l => l.eventId));
-        if (used.has(plan.singola.eventId)) {
-          const rows = asArray(iaEvents?.events)
-            .filter(e => eventIsoDate(e) === plan.date && aiEventStart(e) > now)
-            .flatMap(aiSelectionsFromEvent);
-          const alt = chooseAiSingola(rows, used);
-          if (alt) { existing.singola = aiEntrySnapshot('singola', alt); dirty.add(plan.date); }
-        } else { existing.singola = aiEntrySnapshot('singola', plan.singola); dirty.add(plan.date); }
-      }
-      if (!existing.raddoppio && plan.raddoppio) {
-        const singolaEvent = existing.singola?.legs?.[0]?.eventId;
-        let candidate = plan.raddoppio;
-        if (candidate.legs.some(l => l.eventId === singolaEvent)) {
-          // Ricalcola escludendo la partita della Singola gia' salvata.
-          const rows = asArray(iaEvents?.events)
-            .filter(e => eventIsoDate(e) === plan.date && aiEventStart(e) > now)
-            .flatMap(aiSelectionsFromEvent);
-          candidate = chooseAiRaddoppio(rows, { eventId: singolaEvent });
-        }
-        if (candidate) {
-          existing.raddoppio = aiEntrySnapshot('raddoppio', candidate);
-          dirty.add(plan.date);
-        }
-      }
-      if (dirty.has(plan.date)) {
-        existing.partial = !(existing.singola && existing.raddoppio);
-        logs.push(`Diario IA: snapshot ${plan.date} completato (parte mancante aggiunta, selezione esistente invariata).`);
-      } else {
-        logs.push(`Diario IA: snapshot ${plan.date} gia' presente, nessuna modifica.`);
-      }
+      logs.push(`Diario IA: snapshot ${plan.date} creato (Singola + Raddoppio, congelato per tutto il giorno).`);
     } else {
+      // Snapshot gia' presente (anche parziale legacy): congelata per sempre.
+      // Mai completarla ne' sostituirla durante il giorno: una sola proposta.
       logs.push(`Diario IA: snapshot ${plan.date} gia' presente, nessuna modifica.`);
     }
   }
